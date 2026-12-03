@@ -30,8 +30,16 @@ export default function Toolbar({ store }: { store: ProjectStore }) {
         <button className="btn" onClick={() => void store.saveNow()} title="保存工程到浏览器 IndexedDB（Ctrl+S）">
           💾 保存工程
         </button>
-        <button className="btn accent" onClick={() => store.exportSvg()} title="仅导出当前版本全部已确认路径与箭头的 SVG">
-          ⬇ 导出 SVG
+        <button className="btn accent" onClick={() => store.exportSvg()} title="导出全展开稿：全部门控确认路径与箭头的 SVG">
+          ⬇ 导出全展开 SVG
+        </button>
+        <button
+          className="btn accent"
+          onClick={() => store.exportSvgFolded()}
+          disabled={store.doc.foldedGroups.length === 0}
+          title="导出当前折叠视图稿：代理端点 + 重布线路径，均含源关系身份"
+        >
+          ⬇ 导出折叠视图 SVG
         </button>
       </div>
 

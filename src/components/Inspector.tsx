@@ -26,6 +26,7 @@ export default function Inspector({ store }: { store: ProjectStore }) {
   }
   if (sel.kind === 'node') return <NodeInspector store={store} nodeId={sel.id} />;
   if (sel.kind === 'port') return <PortInspector store={store} portId={sel.id} />;
+  if (sel.kind === 'group') return <GroupInspector store={store} groupId={sel.id} />;
   return <RelationInspector store={store} relationId={sel.id} />;
 }
 
@@ -90,6 +91,130 @@ function NodeInspector({ store, nodeId }: { store: ProjectStore; nodeId: string 
       <button className="btn danger block" onClick={() => store.deleteSelection()}>
         删除节点（端口与关系同笔撤销）
       </button>
+
+      <SectionLabel>所属组（改父保持世界位置）</SectionLabel>
+      <ParentSelect store={store} kind="node" id={node.id} currentParent={node.parentId} />
+      <button className="btn block" onClick={() => store.createGroupFromSelection([node.id])}>
+        把该节点包进新组
+      </button>
+    </div>
+  );
+}
+
+function ParentSelect({
+  store,
+  kind,
+  id,
+  currentParent,
+}: {
+  store: ProjectStore;
+  kind: 'node' | 'group';
+  id: string;
+  currentParent: string | null;
+}) {
+  const candidates = store.doc.groups.filter((g) => g.id !== id);
+  return (
+    <select
+      className="field"
+      value={currentParent ?? ''}
+      onChange={(e) => store.reparent(kind, id, e.target.value === '' ? null : e.target.value)}
+    >
+      <option value="">画布根（无父组）</option>
+      {candidates.map((g) => (
+        <option key={g.id} value={g.id}>
+          {g.id} {g.title}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+const GATE_EDGES: Array<{ edge: 0 | 1 | 2 | 3; label: string }> = [
+  { edge: 0, label: '右边 E' },
+  { edge: 1, label: '下边 S' },
+  { edge: 2, label: '左边 W' },
+  { edge: 3, label: '上边 N' },
+];
+
+function GroupInspector({ store, groupId }: { store: ProjectStore; groupId: string }) {
+  const g = store.doc.groups.find((q) => q.id === groupId);
+  if (!g) return <Missing kind="组" id={groupId} />;
+  const gates = store.doc.gates.filter((t) => t.groupId === groupId);
+  const isFolded = store.doc.foldedGroups.includes(groupId);
+  const childNodes = store.doc.nodes.filter((n) => n.parentId === groupId);
+  const childGroups = store.doc.groups.filter((q) => q.parentId === groupId);
+  return (
+    <div className="inspector-body">
+      <SectionLabel>矩形容器组 <code>{g.id}</code></SectionLabel>
+      <label className="field-label">标题</label>
+      <TextCommit key={`gt-${g.id}-${g.title}`} value={g.title} onCommit={(v) => store.commitGroupPatch(groupId, { title: v })} />
+
+      <div className="row-2">
+        <div>
+          <label className="field-label">局部 X</label>
+          <NumberCommit key={`gx-${g.id}-${g.x}`} value={g.x} min={0} onCommit={(v) => store.commitGroupPatch(groupId, { x: v })} />
+        </div>
+        <div>
+          <label className="field-label">局部 Y</label>
+          <NumberCommit key={`gy-${g.id}-${g.y}`} value={g.y} min={0} onCommit={(v) => store.commitGroupPatch(groupId, { y: v })} />
+        </div>
+      </div>
+      <div className="row-2">
+        <div>
+          <label className="field-label">宽 W（≥4）</label>
+          <NumberCommit key={`gw-${g.id}-${g.w}`} value={g.w} min={4} onCommit={(v) => store.commitGroupPatch(groupId, { w: v })} />
+        </div>
+        <div>
+          <label className="field-label">高 H（≥4）</label>
+          <NumberCommit key={`gh-${g.id}-${g.h}`} value={g.h} min={4} onCommit={(v) => store.commitGroupPatch(groupId, { h: v })} />
+        </div>
+      </div>
+      <p className="hint">坐标为父组局部整数坐标；缩小组边界若会裁掉孩子或破坏 1 格通道，整次拒绝。</p>
+
+      <SectionLabel>父组</SectionLabel>
+      <ParentSelect store={store} kind="group" id={g.id} currentParent={g.parentId} />
+
+      <SectionLabel>边界门（{gates.length}）——跨组关系唯一合法穿边界点</SectionLabel>
+      <div className="edge-btn-grid">
+        {GATE_EDGES.map((b) => (
+          <button key={b.edge} className="btn small" onClick={() => store.addGate(groupId, b.edge)}>
+            ＋{b.label}门
+          </button>
+        ))}
+      </div>
+      {gates.length === 0 && <p className="hint">该组还没有门：任何需要穿越该组边界的关系都会被阻断（不产生穿墙路径）。</p>}
+      <ul className="port-list">
+        {gates.map((t) => {
+          const maxAlong = (t.edge === 0 || t.edge === 2 ? g.h : g.w) - 1;
+          return (
+            <li key={t.id}>
+              <div className="gate-row">
+                <code>{t.id}</code>
+                <span>{['E', 'S', 'W', 'N'][t.edge]} 边 along</span>
+                <NumberCommit value={t.along} min={1} max={maxAlong} onCommit={(v) => store.commitGateAlong(t.id, v)} />
+                <button className="btn small danger" onClick={() => store.deleteGate(t.id)} title="删除该门；引用它的关系将重新求解">
+                  删
+                </button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      <SectionLabel>直接孩子</SectionLabel>
+      <p className="hint">
+        节点 {childNodes.length} 个：{childNodes.map((n) => n.id).join('、') || '—'}；子组 {childGroups.length} 个：
+        {childGroups.map((q) => q.id).join('、') || '—'}
+      </p>
+
+      <div className="edge-btn-grid">
+        <button className="btn" onClick={() => store.toggleFold(groupId)}>
+          {isFolded ? '展开组（恢复原始端口与完整路由）' : '折叠组（边界显示代理端点）'}
+        </button>
+        <button className="btn danger" onClick={() => store.dissolveGroup(groupId)}>
+          解散组（孩子改父到上级）
+        </button>
+      </div>
     </div>
   );
 }
@@ -176,7 +301,16 @@ function RelationInspector({ store, relationId }: { store: ProjectStore; relatio
         </dd>
         <dt>罚值 P</dt>
         <dd>{store.doc.turnPenalty}</dd>
+        <dt>穿越门序列</dt>
+        <dd>{rt?.gatesUsed && rt.gatesUsed.length > 0 ? rt.gatesUsed.join(' → ') : '—（同区域或待求解）'}</dd>
       </dl>
+
+      {store.doc.foldedGroups.length > 0 && store.foldedRuntimes[rel.id] && (
+        <>
+          <SectionLabel>折叠视图代理</SectionLabel>
+          <FoldProxyInfo store={store} relationId={rel.id} />
+        </>
+      )}
 
       <SectionLabel>求解状态（绑定输入版本）</SectionLabel>
       {!rt || rt.phase === 'solving' ? (
@@ -213,6 +347,31 @@ function RelationInspector({ store, relationId }: { store: ProjectStore; relatio
         删除关系 {rel.id}
       </button>
     </div>
+  );
+}
+
+function FoldProxyInfo({ store, relationId }: { store: ProjectStore; relationId: string }) {
+  const rt = store.foldedRuntimes[relationId];
+  if (!rt) return <p className="hint">该关系在当前折叠视图下不可见（纯内部关系已隐藏）。</p>;
+  if (rt.phase !== 'confirmed' || !rt.route) {
+    return <p className="status-line warn">折叠重布线{rt.phase === 'blocked' ? `阻断：${rt.reason}` : '求解中…'}</p>;
+  }
+  const proxies = [rt.route.sourceProxy, rt.route.targetProxy].filter((p): p is NonNullable<typeof p> => !!p);
+  if (proxies.length === 0) return <p className="hint">两端均可见，无代理端点。</p>;
+  return (
+    <ul className="port-list">
+      {proxies.map((proxy) => (
+        <li key={`${proxy.relationId}-${proxy.side}`}>
+          <span className="link-row">
+            <code>{proxy.side === 'source' ? '源代理' : '目标代理'}</code>
+            <span>
+              真实端口 <b>{proxy.originalPortId}</b> / 节点 {proxy.originalNodeId} → 门 <b>{proxy.gateId ?? '?'}</b>
+            </span>
+          </span>
+        </li>
+      ))}
+      <li className="hint">代理只用于折叠视图呈现与重布线；展开后恢复原始端口身份，关系不会被合并。</li>
+    </ul>
   );
 }
 

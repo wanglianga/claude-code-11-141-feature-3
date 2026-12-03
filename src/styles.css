@@ -793,6 +793,31 @@ code {
 .port-marker {
   touch-action: none;
 }
+.group-shape {
+  touch-action: none;
+}
+.group-shape .fold-toggle {
+  cursor: pointer;
+  touch-action: none;
+}
+.gate-marker {
+  pointer-events: none;
+}
+.gate-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gate-row .field.num {
+  width: 72px;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.btn.small.danger {
+  padding: 2px 8px;
+}
 
 .canvas-hint {
   position: absolute;

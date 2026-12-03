@@ -1,19 +1,19 @@
 /**
  * SVG 画布：模型坐标 → 屏幕变换（zoom/tx/ty）只影响呈现。
- * 交互：
- * - 拖节点（整数格、越界/相交拒绝），节点端口随动；
- * - 从端口拖出橡皮筋到另一端口建立有向关系；
- * - 拖空白平移、滚轮以光标为中心缩放、双击适应；
- * - 点击折线按屏幕容差命中真实线段，同点多线按稳定关系编号循环轮选；
- * - 拖动中文档旧路径保留显示但标“待重算”。
+ * 组特性渲染：
+ * - 节点/端口/组全部按世界坐标绘制（文档存父组局部坐标，worldView 统一换算）；
+ * - 组以虚线环墙呈现，门以琥珀方块+法向短段呈现；折叠组实体化为实心容器并隐藏后代；
+ * - 折叠时跨组关系改由 foldedRuntimes 的代理折线呈现，代理方块带稳定真实端点提示；
+ * - 组标题栏提供折叠/展开按钮，组体可整体拖动（子孙局部坐标不变）。
  */
 import { useEffect, useRef, useState } from 'react';
-import { DIRS, FlowPort, Pt } from '../types';
+import { DIRS, Pt } from '../types';
 import { distanceToPolyline, validatePort } from '../geometry/grid';
 import { polylineMidpoint } from '../geometry/labels';
 import { fitNodeTitle, titleHaloWidth } from '../geometry/textFit';
 import { ProjectStore } from '../state/store';
 import { useStore } from '../state/useStore';
+import { deriveFoldedView } from '../geometry/groups';
 
 interface CanvasProps {
   store: ProjectStore;
@@ -52,11 +52,17 @@ export default function Canvas({ store }: CanvasProps) {
   const [connectPoint, setConnectPoint] = useState<Pt | null>(null);
   const [hoverPort, setHoverPort] = useState<string | null>(null);
   const [hoverRel, setHoverRel] = useState<string | null>(null);
-  const [draggingNode, setDraggingNode] = useState<string | null>(null);
+  const [draggingKind, setDraggingKind] = useState<'node' | 'group' | null>(null);
   const [blockedMove, setBlockedMove] = useState(false);
   const dragActiveRef = useRef(false);
 
-  // 容器尺寸观察
+  const view = store.world();
+  const folded = deriveFoldedView(view);
+  const hasFold = view.foldedGroups.length > 0;
+  const hiddenNodeIds = folded.hiddenNodeIds;
+  const worldNodeById = new Map(view.nodes.map((n) => [n.id, n]));
+  const worldPortById = new Map(view.ports.map((p) => [p.id, p]));
+
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
@@ -68,7 +74,6 @@ export default function Canvas({ store }: CanvasProps) {
     return () => ro.disconnect();
   }, []);
 
-  /** 模型坐标 ← 浏览器客户区坐标（SVG 铺满容器、无 viewBox 缩放） */
   const toModel = (clientX: number, clientY: number): Pt => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
@@ -104,7 +109,6 @@ export default function Canvas({ store }: CanvasProps) {
     });
   };
 
-  // 首次拿到尺寸后适应画布
   useEffect(() => {
     if (!fittedRef.current && size.w > 100 && size.h > 100) {
       fittedRef.current = true;
@@ -113,7 +117,6 @@ export default function Canvas({ store }: CanvasProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [size.w, size.h]);
 
-  // 非被动 wheel，阻止页面滚动并以光标为中心缩放
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
@@ -130,14 +133,14 @@ export default function Canvas({ store }: CanvasProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [store]);
 
-  /** 屏幕容差内命中端口（用于连线落点） */
-  const portAtClient = (clientX: number, clientY: number, excludeId?: string): FlowPort | null => {
+  const portAtClient = (clientX: number, clientY: number, excludeId?: string) => {
     const m = toModel(clientX, clientY);
     const radius = 13 / store.view.zoom;
-    let best: FlowPort | null = null;
+    let best: (typeof view.ports)[number] | null = null;
     let bestD = radius;
-    for (const p of store.doc.ports) {
+    for (const p of view.ports) {
       if (p.id === excludeId) continue;
+      if (hiddenNodeIds.has(p.nodeId)) continue; // 折叠隐藏的端口不可连线
       const d = Math.hypot(p.x - m.x, p.y - m.y);
       if (d <= bestD) {
         bestD = d;
@@ -147,11 +150,17 @@ export default function Canvas({ store }: CanvasProps) {
     return best;
   };
 
-  /** 屏幕容差命中真实线段，返回按文档稳定次序排列的关系 id */
   const edgesAtClient = (clientX: number, clientY: number): string[] => {
     const m = toModel(clientX, clientY);
     const tol = HIT_TOL_PX / store.view.zoom;
     const hits: string[] = [];
+    if (hasFold) {
+      for (const [relId, rt] of Object.entries(store.foldedRuntimes)) {
+        const pts = rt.phase === 'confirmed' ? rt.route?.points : undefined;
+        if (pts && distanceToPolyline(m, pts) <= tol) hits.push(relId);
+      }
+      return hits;
+    }
     for (const rel of store.doc.relations) {
       const rt = store.runtimes[rel.id];
       const pts = rt?.phase === 'confirmed' ? rt.path?.points : undefined;
@@ -161,7 +170,6 @@ export default function Canvas({ store }: CanvasProps) {
     return hits;
   };
 
-  /** 空白点击：折线轮选 / 取消选择 */
   const handleBackgroundClick = (clientX: number, clientY: number): void => {
     const candidates = edgesAtClient(clientX, clientY);
     if (candidates.length === 0) {
@@ -172,7 +180,6 @@ export default function Canvas({ store }: CanvasProps) {
     if (sel?.kind === 'relation') {
       const idx = candidates.indexOf(sel.id);
       if (idx >= 0) {
-        // 同点多线：在命中集合中按稳定编号次序循环到下一条
         const next = candidates[(idx + 1) % candidates.length];
         store.select({ kind: 'relation', id: next });
         return;
@@ -181,22 +188,21 @@ export default function Canvas({ store }: CanvasProps) {
     store.select({ kind: 'relation', id: candidates[0] });
   };
 
-  // ---------- 节点拖动 ----------
-  const onNodePointerDown = (e: React.PointerEvent<SVGGElement>, nodeId: string): void => {
+  // ---------- 节点拖动（世界坐标） ----------
+  const onNodePointerDown = (e: React.PointerEvent<SVGGElement>, nodeId: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     store.select({ kind: 'node', id: nodeId });
-    const node = store.doc.nodes.find((n) => n.id === nodeId);
-    if (!node) return;
+    const wn = worldNodeById.get(nodeId);
+    if (!wn) return;
     const startClient = { x: e.clientX, y: e.clientY };
-    const startPos = { x: node.x, y: node.y };
+    const startPos = { x: wn.x, y: wn.y };
     let moved = false;
     dragActiveRef.current = true;
-    setDraggingNode(nodeId);
+    setDraggingKind('node');
     setBlockedMove(false);
     store.beginDrag('node', nodeId);
-
     attachWindowDrag({
       onMove: (ev) => {
         if (Math.abs(ev.clientX - startClient.x) + Math.abs(ev.clientY - startClient.y) > 3) moved = true;
@@ -208,7 +214,38 @@ export default function Canvas({ store }: CanvasProps) {
       },
       onEnd: () => {
         dragActiveRef.current = false;
-        setDraggingNode(null);
+        setDraggingKind(null);
+        setBlockedMove(false);
+        store.endDrag();
+      },
+    });
+  };
+
+  // ---------- 组整体拖动 ----------
+  const onGroupPointerDown = (e: React.PointerEvent<SVGGElement>, groupId: string) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    store.select({ kind: 'group', id: groupId });
+    const g = view.groups.find((q) => q.id === groupId);
+    if (!g) return;
+    const startClient = { x: e.clientX, y: e.clientY };
+    const startPos = { x: g.x, y: g.y };
+    let moved = false;
+    dragActiveRef.current = true;
+    setDraggingKind('group');
+    setBlockedMove(false);
+    store.beginDrag('group', groupId);
+    attachWindowDrag({
+      onMove: (ev) => {
+        if (Math.abs(ev.clientX - startClient.x) + Math.abs(ev.clientY - startClient.y) > 3) moved = true;
+        const z = store.view.zoom;
+        const ok = store.dragGroupTo(groupId, startPos.x + (ev.clientX - startClient.x) / z, startPos.y + (ev.clientY - startClient.y) / z);
+        setBlockedMove(moved && !ok);
+      },
+      onEnd: () => {
+        dragActiveRef.current = false;
+        setDraggingKind(null);
         setBlockedMove(false);
         store.endDrag();
       },
@@ -216,25 +253,27 @@ export default function Canvas({ store }: CanvasProps) {
   };
 
   // ---------- 端口连线 ----------
-  const onPortPointerDown = (e: React.PointerEvent<SVGGElement>, port: FlowPort): void => {
+  const onPortPointerDown = (e: React.PointerEvent<SVGGElement>, portId: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
-    store.select({ kind: 'port', id: port.id });
+    const p = worldPortById.get(portId);
+    if (!p) return;
+    store.select({ kind: 'port', id: portId });
     dragActiveRef.current = true;
-    setConnectFrom(port.id);
+    setConnectFrom(portId);
     setConnectPoint(toModel(e.clientX, e.clientY));
     setHoverPort(null);
     attachWindowDrag({
       onMove: (ev) => {
         setConnectPoint(toModel(ev.clientX, ev.clientY));
-        const target = portAtClient(ev.clientX, ev.clientY, port.id);
+        const target = portAtClient(ev.clientX, ev.clientY, portId);
         setHoverPort(target?.id ?? null);
       },
       onEnd: (ev) => {
         dragActiveRef.current = false;
-        const target = portAtClient(ev.clientX, ev.clientY, port.id);
-        if (target) store.addRelation(port.id, target.id);
+        const target = portAtClient(ev.clientX, ev.clientY, portId);
+        if (target) store.addRelation(portId, target.id);
         setConnectFrom(null);
         setConnectPoint(null);
         setHoverPort(null);
@@ -242,7 +281,6 @@ export default function Canvas({ store }: CanvasProps) {
     });
   };
 
-  // ---------- 空白平移 / 点击 ----------
   const onRootPointerDown = (e: React.PointerEvent<SVGSVGElement>): void => {
     if (e.button !== 0 && e.button !== 1) return;
     e.preventDefault();
@@ -279,11 +317,12 @@ export default function Canvas({ store }: CanvasProps) {
     zoomAtScreen(el.clientWidth / 2, el.clientHeight / 2, store.view.zoom * factor);
   };
 
-  const { doc, view } = store;
-  const summary = store.pathSummary();
-  const connectSource = connectFrom ? doc.ports.find((p) => p.id === connectFrom) ?? null : null;
-
+  const { doc } = store;
+  const summary = hasFold ? store.foldedSummary() : store.pathSummary();
+  const connectSource = connectFrom ? worldPortById.get(connectFrom) ?? null : null;
   const cursorStyle = hoverRel ? 'pointer' : 'default';
+  const foldedRootSet = new Set(folded.foldedRootIds);
+  const visibleGroupIds = new Set(folded.visibleGroups.map((g) => g.id));
 
   return (
     <div className="canvas-wrap" ref={wrapRef}>
@@ -316,231 +355,214 @@ export default function Canvas({ store }: CanvasProps) {
           </pattern>
         </defs>
 
-        <g transform={`translate(${view.tx} ${view.ty}) scale(${view.zoom})`}>
-          {/* 有限整数画布底板 */}
+        <g transform={`translate(${store.view.tx} ${store.view.ty}) scale(${store.view.zoom})`}>
           <rect x={0} y={0} width={doc.width} height={doc.height} fill="#fbfdff" />
           <rect x={0} y={0} width={doc.width} height={doc.height} fill="url(#fo-grid-major)" />
-          <rect
-            x={0.1}
-            y={0.1}
-            width={doc.width - 0.2}
-            height={doc.height - 0.2}
-            fill="none"
-            stroke="#94a3b8"
-            strokeWidth={1.4}
-            vectorEffect="non-scaling-stroke"
-          />
+          <rect x={0.1} y={0.1} width={doc.width - 0.2} height={doc.height - 0.2} fill="none" stroke="#94a3b8" strokeWidth={1.4} vectorEffect="non-scaling-stroke" />
 
-          {/* 关系折线层（不接收指针，命中由屏幕容差算法处理） */}
-          <g className="edge-layer" pointerEvents="none">
-            {doc.relations.map((rel) => {
-              const rt = store.runtimes[rel.id];
-              const path = rt?.phase === 'confirmed' ? rt.path : undefined;
-              if (!path) return null;
-              const selected = store.selection?.kind === 'relation' && store.selection.id === rel.id;
-              const stale = !!rt?.stale;
-              const color = selected ? '#ea580c' : stale ? '#d97706' : '#1d4ed8';
-              const marker = selected ? 'url(#fo-arrow-orange)' : stale ? 'url(#fo-arrow-amber)' : 'url(#fo-arrow-blue)';
-              const pts = path.points.map((p) => `${p.x},${p.y}`).join(' ');
-              return (
-                <g key={rel.id}>
-                  {selected && (
-                    <polyline points={pts} fill="none" stroke="#ffffff" strokeWidth={6.5} vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" opacity={0.85} />
-                  )}
-                  <polyline
-                    points={pts}
-                    fill="none"
-                    stroke={color}
-                    strokeWidth={selected ? 3.4 : 2.4}
-                    vectorEffect="non-scaling-stroke"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeDasharray={stale ? '7 5' : undefined}
-                    opacity={stale ? 0.55 : 0.95}
-                    markerEnd={marker}
-                  />
+          {/* 组环墙层（折叠根组以实心样式另画） */}
+          {folded.visibleGroups.map((g) => {
+            const selected = store.selection?.kind === 'group' && store.selection.id === g.id;
+            const isFoldedRoot = foldedRootSet.has(g.id);
+            return (
+              <g
+                key={g.id}
+                className="group-shape"
+                onPointerDown={(e) => onGroupPointerDown(e, g.id)}
+                style={{ cursor: draggingKind === 'group' ? (blockedMove ? 'not-allowed' : 'grabbing') : 'grab' }}
+              >
+                <rect
+                  x={g.x}
+                  y={g.y}
+                  width={g.w}
+                  height={g.h}
+                  rx={1.2}
+                  ry={1.2}
+                  fill={isFoldedRoot ? '#e0e7ff' : '#f1f5ff'}
+                  fillOpacity={isFoldedRoot ? 0.85 : 0.5}
+                  stroke={selected ? '#ea580c' : '#6366f1'}
+                  strokeWidth={selected ? 2.4 : 1.6}
+                  strokeDasharray={isFoldedRoot ? undefined : '5 3'}
+                  vectorEffect="non-scaling-stroke"
+                />
+                <text x={g.x + 0.8} y={g.y + 1.9} fontSize={1.5} fill="#4338ca" pointerEvents="none">
+                  {g.id} {g.title}{isFoldedRoot ? '（折叠）' : ''}
+                </text>
+                <g
+                  className="fold-toggle"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    store.toggleFold(g.id);
+                  }}
+                >
+                  <rect x={g.x + g.w - 3.2} y={g.y + 0.4} width={2.6} height={2.2} rx={0.4} fill="#ffffff" stroke="#6366f1" strokeWidth={0.25} />
+                  <text x={g.x + g.w - 1.9} y={g.y + 2.05} fontSize={1.6} fill="#4338ca" textAnchor="middle">
+                    {isFoldedRoot ? '+' : '−'}
+                  </text>
+                  <title>{isFoldedRoot ? '展开组（恢复内部节点与原始端口路由）' : '折叠组（隐藏内部节点，边界显示代理端点）'}</title>
                 </g>
-              );
-            })}
+              </g>
+            );
+          })}
 
-            {/* 连线橡皮筋 */}
+          {/* 门标记（仅可见组；折叠根组实体化后其门不单独绘制） */}
+          {[...view.gateGeos.values()]
+            .filter((geo) => visibleGroupIds.has(geo.gate.groupId) && !foldedRootSet.has(geo.gate.groupId))
+            .map((geo) => {
+            const selected = store.selection?.kind === 'group' && store.selection.id === geo.gate.groupId;
+            return (
+              <g key={geo.gate.id} className="gate-marker" pointerEvents="none">
+                <rect x={geo.point.x - 0.55} y={geo.point.y - 0.55} width={1.1} height={1.1} fill="#fef3c7" stroke={selected ? '#ea580c' : '#b45309'} strokeWidth={0.3} />
+                <line x1={geo.inward.x} y1={geo.inward.y} x2={geo.outward.x} y2={geo.outward.y} stroke="#b45309" strokeWidth={0.25} strokeDasharray="0.7 0.6" />
+                <title>{`门 ${geo.gate.id}（组 ${geo.gate.groupId} 边${['E', 'S', 'W', 'N'][geo.gate.edge]} along=${geo.gate.along}）：只允许法向直穿`}</title>
+              </g>
+            );
+          })}
+
+          {/* 关系折线层 */}
+          <g className="edge-layer" pointerEvents="none">
+            {!hasFold &&
+              doc.relations.map((rel) => {
+                const rt = store.runtimes[rel.id];
+                const path = rt?.phase === 'confirmed' ? rt.path : undefined;
+                if (!path) return null;
+                const selected = store.selection?.kind === 'relation' && store.selection.id === rel.id;
+                const stale = !!rt?.stale;
+                const color = selected ? '#ea580c' : stale ? '#d97706' : '#1d4ed8';
+                const marker = selected ? 'url(#fo-arrow-orange)' : stale ? 'url(#fo-arrow-amber)' : 'url(#fo-arrow-blue)';
+                const pts = path.points.map((p) => `${p.x},${p.y}`).join(' ');
+                return (
+                  <g key={rel.id}>
+                    {selected && <polyline points={pts} fill="none" stroke="#ffffff" strokeWidth={6.5} vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" opacity={0.85} />}
+                    <polyline points={pts} fill="none" stroke={color} strokeWidth={selected ? 3.4 : 2.4} vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" strokeDasharray={stale ? '7 5' : undefined} opacity={stale ? 0.55 : 0.95} markerEnd={marker} />
+                  </g>
+                );
+              })}
+
+            {/* 折叠视图代理折线 */}
+            {hasFold &&
+              Object.values(store.foldedRuntimes).map((rt) => {
+                if (rt.phase !== 'confirmed' || !rt.route) return null;
+                const relId = rt.route.plan.relationId;
+                const selected = store.selection?.kind === 'relation' && store.selection.id === relId;
+                const pts = rt.route.points.map((p) => `${p.x},${p.y}`).join(' ');
+                return (
+                  <g key={`fold-${relId}`}>
+                    {selected && <polyline points={pts} fill="none" stroke="#ffffff" strokeWidth={6.5} vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" opacity={0.85} />}
+                    <polyline points={pts} fill="none" stroke={selected ? '#ea580c' : '#7c3aed'} strokeWidth={selected ? 3.4 : 2.4} vectorEffect="non-scaling-stroke" strokeLinecap="round" strokeLinejoin="round" markerEnd={selected ? 'url(#fo-arrow-orange)' : 'url(#fo-arrow-blue)'} strokeDasharray="2 2" opacity={0.95} />
+                  </g>
+                );
+              })}
+
+            {/* 代理端点方块（带稳定真实端点提示，不合并关系） */}
+            {hasFold &&
+              Object.values(store.foldedRuntimes).flatMap((rt) => {
+                if (rt.phase !== 'confirmed' || !rt.route) return [];
+                return [rt.route.sourceProxy, rt.route.targetProxy].filter((p): p is NonNullable<typeof p> => !!p).map((proxy) => {
+                  const pt = proxy.side === 'source' ? rt.route!.sourceProxy!.point : rt.route!.targetProxy!.point;
+                  return (
+                    <g key={`proxy-${rt.route!.plan.relationId}-${proxy.side}`}>
+                      <rect x={pt.x - 0.8} y={pt.y - 0.8} width={1.6} height={1.6} fill="#fde68a" stroke="#b45309" strokeWidth={0.32} />
+                      <title>{`代理端点（关系 ${rt.route!.plan.relationId} · ${proxy.side === 'source' ? '源' : '目标'}）→ 原始端口 ${proxy.originalPortId} / 节点 ${proxy.originalNodeId}，经门 ${proxy.gateId ?? '?'}`}</title>
+                    </g>
+                  );
+                });
+              })}
+
             {connectSource && connectPoint && (
-              <line
-                x1={connectSource.x}
-                y1={connectSource.y}
-                x2={connectPoint.x}
-                y2={connectPoint.y}
-                stroke="#16a34a"
-                strokeWidth={2.4}
-                vectorEffect="non-scaling-stroke"
-                strokeDasharray="7 5"
-                strokeLinecap="round"
-              />
+              <line x1={connectSource.x} y1={connectSource.y} x2={connectPoint.x} y2={connectPoint.y} stroke="#16a34a" strokeWidth={2.4} vectorEffect="non-scaling-stroke" strokeDasharray="7 5" strokeLinecap="round" />
             )}
           </g>
 
-          {/* 节点层 */}
-          {doc.nodes.map((n) => {
+          {/* 节点层（折叠隐藏的不画） */}
+          {folded.visibleNodes.map((n) => {
             const selected = store.selection?.kind === 'node' && store.selection.id === n.id;
-            const isDragging = draggingNode === n.id;
+            const isDragging = draggingKind === 'node';
             const titleFit = fitNodeTitle(n.title, n.w, n.h);
             return (
-              <g
-                key={n.id}
-                transform={`translate(${n.x} ${n.y})`}
-                className="node-shape"
-                onPointerDown={(e) => onNodePointerDown(e, n.id)}
-                style={{ cursor: isDragging ? (blockedMove ? 'not-allowed' : 'grabbing') : 'grab' }}
-              >
-                <rect
-                  width={n.w}
-                  height={n.h}
-                  rx={0.9}
-                  ry={0.9}
-                  fill={selected ? '#fff7ed' : '#ffffff'}
-                  stroke={selected ? '#ea580c' : blockedMove && isDragging ? '#dc2626' : '#475569'}
-                  strokeWidth={selected ? 2.4 : 1.6}
-                  vectorEffect="non-scaling-stroke"
-                />
-                <text x={0.9} y={1.9} fontSize={1.35} fill="#94a3b8" pointerEvents="none" className="node-id-text">
-                  {n.id}
-                </text>
-                <text
-                  x={n.w / 2}
-                  y={n.h / 2 + (titleFit.vertical ? 0 : 0.7)}
-                  fontSize={titleFit.fontSize}
-                  fill="#0f172a"
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  pointerEvents="none"
-                  transform={titleFit.vertical ? `rotate(-90 ${n.w / 2} ${n.h / 2})` : undefined}
-                  stroke="#ffffff"
-                  strokeWidth={titleHaloWidth(titleFit.fontSize)}
-                  paintOrder="stroke"
-                >
+              <g key={n.id} transform={`translate(${n.x} ${n.y})`} className="node-shape" onPointerDown={(e) => onNodePointerDown(e, n.id)} style={{ cursor: isDragging ? (blockedMove ? 'not-allowed' : 'grabbing') : 'grab' }}>
+                <rect width={n.w} height={n.h} rx={0.9} ry={0.9} fill={selected ? '#fff7ed' : '#ffffff'} stroke={selected ? '#ea580c' : blockedMove && isDragging ? '#dc2626' : '#475569'} strokeWidth={selected ? 2.4 : 1.6} vectorEffect="non-scaling-stroke" />
+                <text x={0.9} y={1.9} fontSize={1.35} fill="#94a3b8" pointerEvents="none">{n.id}</text>
+                <text x={n.w / 2} y={n.h / 2 + (titleFit.vertical ? 0 : 0.7)} fontSize={titleFit.fontSize} fill="#0f172a" textAnchor="middle" dominantBaseline="central" pointerEvents="none" transform={titleFit.vertical ? `rotate(-90 ${n.w / 2} ${n.h / 2})` : undefined} stroke="#ffffff" strokeWidth={titleHaloWidth(titleFit.fontSize)} paintOrder="stroke">
                   {n.title}
                 </text>
               </g>
             );
           })}
 
-          {/* 端口层 */}
-          {doc.ports.map((p) => {
-            const owner = doc.nodes.find((n) => n.id === p.nodeId);
-            const validity = validatePort(p, owner, doc.nodes, doc.width, doc.height);
+          {/* 端口层（折叠隐藏节点的端口不画） */}
+          {view.ports.filter((p) => !hiddenNodeIds.has(p.nodeId)).map((p) => {
+            const owner = worldNodeById.get(p.nodeId);
+            const validity = validatePort(p, owner, view.nodes, doc.width, doc.height);
             const invalid = !validity.valid;
             const selected = store.selection?.kind === 'port' && store.selection.id === p.id;
             const isHoverTarget = hoverPort === p.id;
-            const blockedRel = doc.relations.some(
-              (r) =>
-                (r.sourcePortId === p.id || r.targetPortId === p.id) &&
-                store.runtimes[r.id]?.phase === 'blocked',
-            );
+            const blockedRel = doc.relations.some((r) => (r.sourcePortId === p.id || r.targetPortId === p.id) && store.runtimes[r.id]?.phase === 'blocked');
             const accent = invalid || blockedRel ? '#dc2626' : selected ? '#ea580c' : '#0f172a';
             const dv = DIRS[p.dir];
             return (
-              <g key={p.id} className="port-marker" onPointerDown={(e) => onPortPointerDown(e, p)} style={{ cursor: 'crosshair' }}>
-                <circle cx={p.x} cy={p.y} r={13 / view.zoom} fill="transparent" pointerEvents="all" />
-                <line
-                  x1={p.x}
-                  y1={p.y}
-                  x2={p.x + dv.dx * 1.15}
-                  y2={p.y + dv.dy * 1.15}
-                  stroke={accent}
-                  strokeWidth={1.5}
-                  vectorEffect="non-scaling-stroke"
-                  strokeLinecap="round"
-                  pointerEvents="none"
-                />
-                <circle
-                  cx={p.x}
-                  cy={p.y}
-                  r={0.62}
-                  fill={invalid || blockedRel ? '#fee2e2' : '#ffffff'}
-                  stroke={accent}
-                  strokeWidth={1.7}
-                  vectorEffect="non-scaling-stroke"
-                  pointerEvents="none"
-                />
-                {isHoverTarget && (
-                  <circle cx={p.x} cy={p.y} r={1.5} fill="none" stroke="#16a34a" strokeWidth={2.2} vectorEffect="non-scaling-stroke" pointerEvents="none" />
-                )}
-                {selected && !isHoverTarget && (
-                  <circle cx={p.x} cy={p.y} r={1.15} fill="none" stroke="#ea580c" strokeWidth={1.8} vectorEffect="non-scaling-stroke" pointerEvents="none" />
-                )}
+              <g key={p.id} className="port-marker" onPointerDown={(e) => onPortPointerDown(e, p.id)} style={{ cursor: 'crosshair' }}>
+                <circle cx={p.x} cy={p.y} r={13 / store.view.zoom} fill="transparent" pointerEvents="all" />
+                <line x1={p.x} y1={p.y} x2={p.x + dv.dx * 1.15} y2={p.y + dv.dy * 1.15} stroke={accent} strokeWidth={1.5} vectorEffect="non-scaling-stroke" strokeLinecap="round" pointerEvents="none" />
+                <circle cx={p.x} cy={p.y} r={0.62} fill={invalid || blockedRel ? '#fee2e2' : '#ffffff'} stroke={accent} strokeWidth={1.7} vectorEffect="non-scaling-stroke" pointerEvents="none" />
+                {isHoverTarget && <circle cx={p.x} cy={p.y} r={1.5} fill="none" stroke="#16a34a" strokeWidth={2.2} vectorEffect="non-scaling-stroke" pointerEvents="none" />}
+                {selected && !isHoverTarget && <circle cx={p.x} cy={p.y} r={1.15} fill="none" stroke="#ea580c" strokeWidth={1.8} vectorEffect="non-scaling-stroke" pointerEvents="none" />}
                 <title>{`${p.id}（${owner?.title ?? p.nodeId}）朝${dv.label}出线${invalid ? `；无效：${validity.reason}` : ''}`}</title>
               </g>
             );
           })}
 
-          {/* 标签/徽标覆盖层（最上层，保证可见） */}
+          {/* 阻断徽标 */}
           <g className="label-layer" pointerEvents="none">
             {doc.relations.map((rel) => {
               const rt = store.runtimes[rel.id];
               const selected = store.selection?.kind === 'relation' && store.selection.id === rel.id;
               const hovered = hoverRel === rel.id;
               if (rt?.phase === 'blocked') {
-                const s = doc.ports.find((p) => p.id === rel.sourcePortId);
-                const t = doc.ports.find((p) => p.id === rel.targetPortId);
+                const s = worldPortById.get(rel.sourcePortId);
+                const t = worldPortById.get(rel.targetPortId);
                 if (!s || !t) return null;
                 const mid = { x: (s.x + t.x) / 2, y: (s.y + t.y) / 2 };
                 return <Chip key={`chip-${rel.id}`} at={mid} text={`阻断 ${rel.id}`} tone="red" title={rt.reason ?? '无解'} />;
               }
               const path = rt?.phase === 'confirmed' ? rt.path : undefined;
-              if (!path) return null;
-              const stale = !!rt.stale;
-              if (!selected && !hovered && !stale) return null;
+              if (!path || hasFold) return null;
+              if (!selected && !hovered && !rt.stale) return null;
               const mid = polylineMidpoint(path.points);
-              const text = stale
-                ? '待重算'
-                : selected
-                  ? `${rel.id} · 代价${path.cost} · 长${path.length} · 转${path.turns}`
-                  : rel.id;
-              return <Chip key={`chip-${rel.id}`} at={mid} text={text} tone={stale ? 'amber' : selected ? 'orange' : 'blue'} title={stale ? '文档已变化，路径正在重新求解' : `关系 ${rel.id}`} />;
+              const text = rt.stale ? '待重算' : selected ? `${rel.id} · 代价${path.cost} · 长${path.length} · 转${path.turns}` : rel.id;
+              return <Chip key={`chip-${rel.id}`} at={mid} text={text} tone={rt.stale ? 'amber' : selected ? 'orange' : 'blue'} title={rt.stale ? '文档已变化，路径正在重新求解' : `关系 ${rel.id}`} />;
             })}
           </g>
         </g>
       </svg>
 
-      {/* 左上操作提示 */}
       <div className="canvas-hint">
-        <span><b>拖框</b> 移动节点（连线自动绕障）</span>
-        <span><b>拖端口</b> 到另一端口建立有向关系</span>
-        <span><b>点折线</b> 按容差选中，同点多线再点轮选</span>
-        <span><b>滚轮</b> 缩放 · <b>拖空白</b> 平移 · <b>双击</b> 适应</span>
+        <span><b>拖框/组</b> 移动（组整体平移，连线自动重路由）</span>
+        <span><b>点组右上角 −/+</b> 折叠/展开 · <b>拖端口</b> 建立关系</span>
+        <span><b>点折线</b> 容差选中轮选 · <b>滚轮</b> 缩放 · <b>拖空白</b> 平移</span>
       </div>
 
-      {/* 版本状态横幅 */}
       {summary.total > 0 && (summary.blocked > 0 || summary.solving > 0 || summary.stale > 0) && (
         <div className={`canvas-banner ${summary.blocked > 0 ? 'is-error' : 'is-warn'}`}>
-          {summary.blocked > 0 && <span>⛔ {summary.blocked} 条关系阻断（保留关系，不画穿框线）</span>}
-          {(summary.solving > 0 || summary.stale > 0) && (
-            <span>↻ {summary.solving + summary.stale} 条路径待重算/求解中，完成前禁止导出</span>
-          )}
+          {summary.blocked > 0 && <span>⛔ {summary.blocked} 条关系阻断（无可用门或被隔断，保留关系不画穿墙线）</span>}
+          {(summary.solving > 0 || summary.stale > 0) && <span>↻ {summary.solving + summary.stale} 条路径待重算/求解中，完成前禁止导出</span>}
         </div>
       )}
 
-      {/* 空工程提示 */}
       {doc.nodes.length === 0 && (
         <div className="canvas-empty">
           <p>画布还是空的</p>
           <button className="btn primary" onClick={() => store.addNode()}>＋ 添加第一个矩形节点</button>
-          <p className="muted">或点击顶部「载入示例」查看双框三挡板基准图</p>
         </div>
       )}
 
-      {/* 右下缩放控制 */}
       <div className="zoom-controls">
         <button className="zoom-btn" onClick={() => zoomButton(1 / 1.2)} title="缩小">−</button>
-        <button
-          className="zoom-label"
-          title="恢复 100% 并以视图中心缩放"
-          onClick={() => {
-            const el = wrapRef.current;
-            if (el) zoomAtScreen(el.clientWidth / 2, el.clientHeight / 2, 1);
-          }}
-        >
-          {Math.round(view.zoom * 100)}%
+        <button className="zoom-label" title="恢复 100%" onClick={() => { const el = wrapRef.current; if (el) zoomAtScreen(el.clientWidth / 2, el.clientHeight / 2, 1); }}>
+          {Math.round(store.view.zoom * 100)}%
         </button>
         <button className="zoom-btn" onClick={() => zoomButton(1.2)} title="放大">＋</button>
         <button className="zoom-btn" onClick={fitView} title="适应画布（双击空白）">⤢</button>
@@ -562,20 +584,8 @@ function Chip({ at, text, tone, title }: { at: Pt; text: string; tone: 'red' | '
   return (
     <g transform={`translate(${at.x} ${at.y})`}>
       <title>{title}</title>
-      <rect
-        x={-width / 2}
-        y={-height / 2}
-        width={width}
-        height={height}
-        rx={0.5}
-        ry={0.5}
-        fill={palette.fill}
-        stroke={palette.stroke}
-        strokeWidth={0.22}
-      />
-      <text x={0} y={0.05} fontSize={fontSize} fill={palette.text} textAnchor="middle" dominantBaseline="central">
-        {text}
-      </text>
+      <rect x={-width / 2} y={-height / 2} width={width} height={height} rx={0.5} ry={0.5} fill={palette.fill} stroke={palette.stroke} strokeWidth={0.22} />
+      <text x={0} y={0.05} fontSize={fontSize} fill={palette.text} textAnchor="middle" dominantBaseline="central">{text}</text>
     </g>
   );
 }

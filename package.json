@@ -2,7 +2,7 @@
   "name": "flow-orchestrator",
   "version": "1.0.0",
   "private": true,
-  "description": "浏览器流程图编排应用：TypeScript 几何与状态、React 面板、SVG 图形、IndexedDB 本地保存",
+  "description": "浏览器流程图编排应用：可嵌套组容器、边界门门控路由、折叠代理视图、TypeScript 几何内核、React 面板、SVG、IndexedDB 本地保存",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",

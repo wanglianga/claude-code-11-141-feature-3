@@ -90,7 +90,7 @@ describe('App 浏览器挂载冒烟（jsdom）', () => {
 
     // 导出 SVG：当前版本已全部确认 → 构建并触发下载
     const exportBtn = [...container.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('导出 SVG'),
+      b.textContent?.includes('导出全展开 SVG'),
     )!;
     await act(async () => {
       exportBtn.click();
@@ -101,7 +101,7 @@ describe('App 浏览器挂载冒烟（jsdom）', () => {
       },
       { timeout: 3000 },
     );
-    expect(container.textContent).toContain('已导出 SVG');
-    expect(container.textContent).toContain('1 条当前版本确认路径');
+    expect(container.textContent).toContain('已导出全展开 SVG');
+    expect(container.textContent).toContain('1 条含源关系身份的门控确认路径');
   }, 25000);
 });

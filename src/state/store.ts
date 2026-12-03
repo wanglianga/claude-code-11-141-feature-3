@@ -2,14 +2,21 @@
  * 应用状态中心：工程文档、撤销/重做栈、选择、视图、路径运行时、保存状态、通知、基准结果。
  * 框架无关的纯 TS 类；React 通过 useSyncExternalStore 订阅 tick。
  *
+ * 组特性的事务纪律（强制）：
+ * - 任何写操作都先在深拷贝候选文档上改动，再跑 validateGroupDoc 全量不变量校验
+ *   （树无环、严格包含 + 1 格通道、兄弟不相交、门资格、引用完整性）；
+ * - 校验不过 => 整次拒绝，现网文档一个字段都不改，绝不把孩子裁掉或留下半旧半新状态；
+ * - 校验通过 => 候选文档整体替换现网文档，压入一个撤销步。
+ *
  * 历史粒度：
- * - 节点/端口/关系的增删与属性提交：一次 commit = 一个撤销步；
- * - 拖动节点/端口：拖动过程中只做 live 变更（不刷历史），pointerup 时把
- *   拖动前快照压入 past，因此“连拖”每次拖动各自可撤销；
- * - 删除节点会把其端口与引用关系在同一笔 commit 中级联删除，单次撤销全部恢复。
+ * - 离散提交（增删、属性、改父、组/门/折叠操作）一次 commit = 一个撤销步；
+ * - 拖动过程只做 live 候选替换（不刷历史），pointerup 时把拖动前快照压入 past；
+ * - 删除节点把端口与引用关系、解散组把门与折叠标记在同一笔提交中处理，单次撤销整体恢复。
  */
 import {
+  BoundaryGate,
   Dir,
+  FlowGroup,
   FlowNode,
   FlowPort,
   ProjectDoc,
@@ -23,7 +30,7 @@ import {
   findFreeNodeRect,
   findPortPosition,
   IdGen,
-  parseDoc,
+  parseDocDetailed,
 } from './docUtils';
 import { RouteSolution, SolveWorkMetrics } from '../geometry/solver-types';
 import { BenchmarkReport, runBenchmark } from '../geometry/benchmark';
@@ -34,6 +41,13 @@ import {
   ExportBlockedError,
   safeFileName,
 } from './svgExport';
+import {
+  DocValidationError,
+  WorldView,
+  worldView,
+} from '../geometry/groups';
+import { validateGroupDoc } from '../geometry/groups';
+import { FoldedRoute } from '../geometry/foldRouting';
 
 export interface PathRuntime {
   /** solving = 正在求解当前版本；confirmed = 有合法确认路径；blocked = 本版本无解/非法 */
@@ -47,6 +61,16 @@ export interface PathRuntime {
   path?: RouteSolution;
   reason?: string;
   metrics?: SolveWorkMetrics;
+  /** 门控路由实际穿越的门 id 序列 */
+  gatesUsed?: string[];
+}
+
+export interface FoldedRuntime {
+  phase: 'solving' | 'confirmed' | 'blocked';
+  settledKey: string | null;
+  stale: boolean;
+  route?: FoldedRoute;
+  reason?: string;
 }
 
 export interface Notice {
@@ -56,7 +80,7 @@ export interface Notice {
 }
 
 interface DragSession {
-  kind: 'node' | 'port';
+  kind: 'node' | 'port' | 'group';
   id: string;
   before: ProjectDoc;
   moved: boolean;
@@ -72,6 +96,8 @@ export class ProjectStore {
   selection: Selection | null = null;
   view: ViewState = { zoom: 1, tx: 24, ty: 16 };
   runtimes: Record<string, PathRuntime> = {};
+  /** 折叠视图路由运行时（与全展开路由分别保存、分别绑定版本） */
+  foldedRuntimes: Record<string, FoldedRuntime> = {};
 
   past: ProjectDoc[] = [];
   future: ProjectDoc[] = [];
@@ -86,6 +112,8 @@ export class ProjectStore {
 
   dragSession: DragSession | null = null;
   cursorModel: { x: number; y: number } | null = null;
+  /** 最近一次载入校验失败的定位信息 */
+  loadErrors: string[] = [];
 
   private idGen = new IdGen(this.doc);
   private listeners = new Set<() => void>();
@@ -104,13 +132,22 @@ export class ProjectStore {
     for (const fn of this.listeners) fn();
   }
 
+  /** 当前文档的世界视图（局部坐标 → 世界坐标的唯一换算入口） */
+  world(): WorldView {
+    return worldView(this.doc);
+  }
+
   // ---------- 初始化 / 持久化 ----------
 
   async init(loadFromIDB: () => Promise<ProjectDoc | null> = idbLoadDoc): Promise<void> {
     let doc: ProjectDoc | null = null;
     try {
       const raw = await loadFromIDB();
-      if (raw) doc = parseDoc(raw);
+      if (raw) {
+        const outcome = parseDocDetailed(raw);
+        if (outcome.ok && outcome.doc) doc = outcome.doc;
+        else this.loadErrors = outcome.errors;
+      }
     } catch {
       doc = null;
     }
@@ -135,6 +172,7 @@ export class ProjectStore {
     this.future = [];
     this.selection = null;
     this.runtimes = {};
+    this.foldedRuntimes = {};
     this.dragSession = null;
     this.revision += 1;
   }
@@ -164,6 +202,9 @@ export class ProjectStore {
       nodes: [],
       ports: [],
       relations: [],
+      groups: [],
+      gates: [],
+      foldedGroups: [],
     };
     this.replaceDoc(doc);
     this.setNotice('已新建空白工程', 'info');
@@ -194,21 +235,37 @@ export class ProjectStore {
     this.emit();
   }
 
-  // ---------- 历史 ----------
+  // ---------- 历史与原子提交 ----------
 
-  /** 提交一个离散变更：把变更前文档压入 past（一个撤销步） */
-  private commit(mutator: (doc: ProjectDoc) => void): void {
+  /**
+   * 原子提交：在候选深拷贝上执行 mutator，全量校验通过才整体替换现网文档。
+   * 返回 false 表示整次拒绝（现网文档不变）。
+   */
+  private tryCommit(mutator: (draft: ProjectDoc) => void, rejectPrefix: string): boolean {
+    const draft = cloneDoc(this.doc);
+    mutator(draft);
+    const errors = validateGroupDoc(draft);
+    if (errors.length > 0) {
+      this.setNotice(`${rejectPrefix}，整次操作已拒绝：${errors[0].message}`, 'error');
+      return false;
+    }
     this.past.push(cloneDoc(this.doc));
     if (this.past.length > HISTORY_LIMIT) this.past.shift();
     this.future = [];
-    mutator(this.doc);
+    this.doc = draft;
     this.afterDocMutation();
+    return true;
   }
 
-  /** 拖动中的实时变更：不写历史 */
-  private liveMutate(mutator: (doc: ProjectDoc) => void): void {
-    mutator(this.doc);
+  /** 拖动中的实时候选替换：同样先校验，非法位置直接拒绝，不写历史 */
+  private tryLive(mutator: (draft: ProjectDoc) => void): boolean {
+    const draft = cloneDoc(this.doc);
+    mutator(draft);
+    const errors = validateGroupDoc(draft);
+    if (errors.length > 0) return false;
+    this.doc = draft;
     this.afterDocMutation();
+    return true;
   }
 
   private afterDocMutation(): void {
@@ -230,6 +287,19 @@ export class ProjectStore {
       rt.currentKey = key;
       rt.stale = rt.settledKey !== key;
     }
+    for (const id of Object.keys(this.foldedRuntimes)) {
+      if (!relIds.has(id)) {
+        delete this.foldedRuntimes[id];
+        continue;
+      }
+      const rt = this.foldedRuntimes[id];
+      rt.stale = rt.settledKey !== this.foldKey();
+    }
+  }
+
+  /** 折叠视图版本指纹 = 几何指纹 + 折叠集合 */
+  foldKey(): string {
+    return `${docGeometryKey(this.doc)}#fold=${[...this.doc.foldedGroups].sort().join(',')}`;
   }
 
   undo(): void {
@@ -266,7 +336,9 @@ export class ProjectStore {
         ? this.doc.nodes.some((n) => n.id === sel.id)
         : sel.kind === 'port'
           ? this.doc.ports.some((p) => p.id === sel.id)
-          : this.doc.relations.some((r) => r.id === sel.id);
+          : sel.kind === 'group'
+            ? this.doc.groups.some((g) => g.id === sel.id)
+            : this.doc.relations.some((r) => r.id === sel.id);
     if (!exists) this.selection = null;
   }
 
@@ -307,17 +379,18 @@ export class ProjectStore {
       y: pos.y,
       w,
       h,
+      parentId: null,
     };
-    this.commit((d) => {
+    this.tryCommit((d) => {
       d.nodes.push(node);
-    });
+    }, '添加节点被拒绝');
     this.selection = { kind: 'node', id };
     this.emit();
-    this.setNotice(`已添加矩形节点 ${id}「${node.title}」，可在右侧改标题/尺寸`, 'success');
+    this.setNotice(`已添加矩形节点 ${id}「${node.title}」，可在右侧改标题/尺寸或归入组`, 'success');
     return node;
   }
 
-  /** 数值面板提交节点属性（标题/坐标/尺寸），一次提交一个撤销步 */
+  /** 数值面板提交节点属性（标题/局部坐标/尺寸），一次提交一个撤销步 */
   commitNodePatch(id: string, patch: Partial<Pick<FlowNode, 'title' | 'x' | 'y' | 'w' | 'h'>>): boolean {
     const node = this.doc.nodes.find((n) => n.id === id);
     if (!node) return false;
@@ -328,19 +401,6 @@ export class ProjectStore {
     next.h = Math.max(2, Math.round(next.h));
     if (typeof next.title !== 'string') next.title = node.title;
     if (!next.title.trim()) next.title = `节点 ${this.idGen.nodeNumber}`;
-    if (
-      next.x < 0 ||
-      next.y < 0 ||
-      next.x + next.w > this.doc.width ||
-      next.y + next.h > this.doc.height
-    ) {
-      this.setNotice(`节点 ${id} 超出画布 ${this.doc.width}×${this.doc.height}，已拒绝`, 'error');
-      return false;
-    }
-    if (this.nodeOverlapsOthers(id, next)) {
-      this.setNotice(`节点 ${id} 与其他节点闭矩形相交，已拒绝`, 'error');
-      return false;
-    }
     const unchanged =
       next.title === node.title &&
       next.x === node.x &&
@@ -349,40 +409,53 @@ export class ProjectStore {
       next.h === node.h;
     if (unchanged) return true;
 
-    this.commit((d) => {
+    const ok = this.tryCommit((d) => {
       const n = d.nodes.find((x) => x.id === id)!;
       const oldX = n.x;
       const oldY = n.y;
       Object.assign(n, next);
-      // 移动节点时端口整体平移，保持相对位置
       const dx = n.x - oldX;
       const dy = n.y - oldY;
       for (const p of d.ports) {
         if (p.nodeId !== id) continue;
         p.x += dx;
         p.y += dy;
-        reanchorPort(p, n); // 尺寸变化后保证端口仍在声明边内部
+        reanchorPort(p, n);
+      }
+    }, `节点 ${id} 属性修改被拒绝`);
+    return ok;
+  }
+
+  /** 拖动节点到世界整数坐标（自动换算父组局部坐标）；非法位置保持上一合法位置 */
+  dragNodeTo(id: string, worldX: number, worldY: number): boolean {
+    const node = this.doc.nodes.find((n) => n.id === id);
+    if (!node) return false;
+    const origin = this.parentOrigin(node.parentId);
+    const lx = Math.round(worldX) - origin.x;
+    const ly = Math.round(worldY) - origin.y;
+    if (lx === node.x && ly === node.y) return true;
+    const ok = this.tryLive((d) => {
+      const n = d.nodes.find((q) => q.id === id)!;
+      const dx = lx - n.x;
+      const dy = ly - n.y;
+      n.x = lx;
+      n.y = ly;
+      for (const p of d.ports) {
+        if (p.nodeId === id) {
+          p.x += dx;
+          p.y += dy;
+        }
       }
     });
-    return true;
+    if (ok && this.dragSession?.kind === 'node' && this.dragSession.id === id) this.dragSession.moved = true;
+    return ok;
   }
 
-  private nodeOverlapsOthers(id: string, candidate: FlowNode): boolean {
-    return this.doc.nodes.some((n) => {
-      if (n.id === id) return false;
-      return (
-        candidate.x <= n.x + n.w &&
-        n.x <= candidate.x + candidate.w &&
-        candidate.y <= n.y + n.h &&
-        n.y <= candidate.y + candidate.h
-      );
-    });
-  }
-
-  canPlaceNode(id: string, x: number, y: number, w: number, h: number): boolean {
-    if (x < 0 || y < 0 || x + w > this.doc.width || y + h > this.doc.height) return false;
-    const candidate: FlowNode = { id, title: '', x, y, w, h };
-    return !this.nodeOverlapsOthers(id, candidate);
+  /** 父组世界原点（根级为 0,0） */
+  private parentOrigin(parentId: string | null): { x: number; y: number } {
+    if (parentId === null) return { x: 0, y: 0 };
+    const g = this.world().groups.find((q) => q.id === parentId);
+    return g ? { x: g.x, y: g.y } : { x: 0, y: 0 };
   }
 
   // ---------- 端口 ----------
@@ -400,60 +473,38 @@ export class ProjectStore {
     }
     const id = this.idGen.nextPortId();
     const port: FlowPort = { id, nodeId, x: pos.x, y: pos.y, dir: pos.dir as Dir };
-    this.commit((d) => {
+    this.tryCommit((d) => {
       d.ports.push(port);
-    });
+    }, '放置端口被拒绝');
     this.selection = { kind: 'port', id };
     this.emit();
     this.setNotice(`已在 ${nodeId} ${edgeName(edge)}边放置端口 ${id}（朝外 ${dirName(port.dir)}）`, 'success');
     return port;
   }
 
-  beginDrag(kind: 'node' | 'port', id: string): void {
+  beginDrag(kind: 'node' | 'port' | 'group', id: string): void {
     this.dragSession = { kind, id, before: cloneDoc(this.doc), moved: false };
   }
 
-  /** 拖动节点：目标为左上角绝对整数坐标；非法位置（越界/相交）保持上一合法位置 */
-  dragNodeTo(id: string, nx: number, ny: number): boolean {
-    const node = this.doc.nodes.find((n) => n.id === id);
-    if (!node) return false;
-    const x = Math.round(nx);
-    const y = Math.round(ny);
-    if (x === node.x && y === node.y) return true;
-    if (!this.canPlaceNode(id, x, y, node.w, node.h)) return false;
-    const dx = x - node.x;
-    const dy = y - node.y;
-    this.liveMutate((d) => {
-      const n = d.nodes.find((q) => q.id === id)!;
-      n.x = x;
-      n.y = y;
-      for (const p of d.ports) {
-        if (p.nodeId === id) {
-          p.x += dx;
-          p.y += dy;
-        }
-      }
-    });
-    if (this.dragSession?.kind === 'node' && this.dragSession.id === id) this.dragSession.moved = true;
-    return true;
-  }
-
-  /** 拖动端口：约束在声明边的内部整数点上，方向不变 */
-  dragPortTo(id: string, mx: number, my: number): boolean {
+  /** 拖动端口：约束在声明边的内部整数点上，方向不变（局部坐标） */
+  dragPortTo(id: string, worldX: number, worldY: number): boolean {
     const port = this.doc.ports.find((p) => p.id === id);
     if (!port) return false;
     const node = this.doc.nodes.find((n) => n.id === port.nodeId);
     if (!node) return false;
+    const origin = this.parentOrigin(node.parentId);
+    const mx = worldX - origin.x;
+    const my = worldY - origin.y;
     const { x, y } = clampedPortTarget(port, node, mx, my);
     if (x === port.x && y === port.y) return true;
     if (this.doc.ports.some((q) => q.id !== id && q.x === x && q.y === y)) return false;
-    this.liveMutate((d) => {
+    const ok = this.tryLive((d) => {
       const p = d.ports.find((q) => q.id === id)!;
       p.x = x;
       p.y = y;
     });
-    if (this.dragSession?.kind === 'port' && this.dragSession.id === id) this.dragSession.moved = true;
-    return true;
+    if (ok && this.dragSession?.kind === 'port' && this.dragSession.id === id) this.dragSession.moved = true;
+    return ok;
   }
 
   endDrag(): void {
@@ -479,26 +530,25 @@ export class ProjectStore {
       this.setNotice('该位置已被同边另一个端口占用', 'error');
       return false;
     }
-    this.commit((d) => {
+    return this.tryCommit((d) => {
       const p = d.ports.find((q) => q.id === id)!;
       p.x = target.x;
       p.y = target.y;
-    });
-    return true;
+    }, `端口 ${id} 位置修改被拒绝`);
   }
 
   /** 重命名工程（失焦/回车提交，一个撤销步） */
   renameProject(name: string): void {
     const trimmed = name.trim();
     if (!trimmed || trimmed === this.doc.name) return;
-    this.commit((d) => {
+    this.tryCommit((d) => {
       d.name = trimmed;
-    });
+    }, '重命名被拒绝');
   }
 
   // ---------- 关系 ----------
 
-  addRelation(sourcePortId: string, targetPortId: string): FlowRelationLike | null {
+  addRelation(sourcePortId: string, targetPortId: string): ProjectDoc['relations'][number] | null {
     if (sourcePortId === targetPortId) {
       this.setNotice('不能把端口连接到它自己', 'error');
       return null;
@@ -520,12 +570,12 @@ export class ProjectStore {
     }
     const id = this.idGen.nextRelationId();
     const rel = { id, sourcePortId, targetPortId };
-    this.commit((d) => {
+    this.tryCommit((d) => {
       d.relations.push(rel);
-    });
+    }, '建立关系被拒绝');
     this.selection = { kind: 'relation', id };
     this.emit();
-    this.setNotice(`已建立有向关系 ${id}，求解器正在计算避让路径`, 'success');
+    this.setNotice(`已建立有向关系 ${id}，求解器正在计算门控避让路径`, 'success');
     return rel;
   }
 
@@ -533,7 +583,11 @@ export class ProjectStore {
   deleteSelection(): void {
     const sel = this.selection;
     if (!sel) return;
-    this.commit((d) => {
+    if (sel.kind === 'group') {
+      this.dissolveGroup(sel.id);
+      return;
+    }
+    this.tryCommit((d) => {
       if (sel.kind === 'relation') {
         d.relations = d.relations.filter((r) => r.id !== sel.id);
         return;
@@ -552,10 +606,313 @@ export class ProjectStore {
       d.relations = d.relations.filter(
         (r) => !portIds.has(r.sourcePortId) && !portIds.has(r.targetPortId),
       );
-    });
+    }, '删除被拒绝');
     this.selection = null;
     this.emit();
     this.setNotice('已删除（关联端口与关系同笔删除，Ctrl+Z 可整体撤销）', 'info');
+  }
+
+  // ---------- 组：创建 / 改父 / 移动 / 调边界 / 解散 ----------
+
+  /**
+   * 把当前选中节点（或显式给出的节点 id 集合）包进新组：
+   * 新组取这些节点世界包围盒外扩 1 格通道，建在它们共同父组下，节点改父但保世界位置。
+   */
+  createGroupFromSelection(extraNodeIds: string[] = []): FlowGroup | null {
+    const ids = new Set(extraNodeIds);
+    if (this.selection?.kind === 'node') ids.add(this.selection.id);
+    if (ids.size === 0) return this.addEmptyGroup();
+    return this.wrapNodesIntoGroup([...ids]);
+  }
+
+  /** 显式按 id 集合建组（Canvas 框选/测试使用） */
+  wrapNodesIntoGroup(nodeIds: string[]): FlowGroup | null {
+    const world = this.world();
+    const targets = nodeIds
+      .map((id) => world.nodes.find((n) => n.id === id))
+      .filter((n): n is NonNullable<typeof n> => !!n);
+    if (targets.length === 0) {
+      this.setNotice('建组失败：没有选中任何节点', 'error');
+      return null;
+    }
+    const parentIds = new Set(targets.map((n) => n.parentId));
+    if (parentIds.size !== 1) {
+      this.setNotice('建组失败：所选节点不属于同一个直接父组，不能包进同一个新组', 'error');
+      return null;
+    }
+    const parentId = [...parentIds][0];
+    const origin = this.parentOrigin(parentId);
+    const minX = Math.min(...targets.map((n) => n.x)) - 1;
+    const minY = Math.min(...targets.map((n) => n.y)) - 1;
+    const maxX = Math.max(...targets.map((n) => n.x + n.w)) + 1;
+    const maxY = Math.max(...targets.map((n) => n.y + n.h)) + 1;
+    const gid = this.idGen.nextGroupId();
+    const group: FlowGroup = {
+      id: gid,
+      title: `组 ${this.idGen.groupSeq}`,
+      parentId,
+      x: minX - origin.x,
+      y: minY - origin.y,
+      w: maxX - minX,
+      h: maxY - minY,
+    };
+    const ok = this.tryCommit((d) => {
+      d.groups.push(group);
+      const gw = { x: group.x + origin.x, y: group.y + origin.y };
+      for (const nid of nodeIds) {
+        const n = d.nodes.find((q) => q.id === nid)!;
+        const wn = world.nodes.find((q) => q.id === nid)!;
+        // 保世界位置：世界坐标 - 新组世界原点
+        n.x = wn.x - gw.x;
+        n.y = wn.y - gw.y;
+        n.parentId = gid;
+        for (const p of d.ports) {
+          if (p.nodeId !== nid) continue;
+          const wp = world.ports.find((q) => q.id === p.id)!;
+          p.x = wp.x - gw.x;
+          p.y = wp.y - gw.y;
+        }
+      }
+    }, '创建组被拒绝');
+    if (!ok) return null;
+    this.selection = { kind: 'group', id: gid };
+    this.emit();
+    this.setNotice(`已创建组 ${gid}，所选节点已改父到该组（世界位置保持不变）`, 'success');
+    return group;
+  }
+
+  addEmptyGroup(): FlowGroup | null {
+    const w = 20;
+    const h = 16;
+    const pos = findFreeNodeRect(this.doc.nodes, this.doc.width, this.doc.height, w, h);
+    if (!pos) {
+      this.setNotice('画布中没有足够空位放置新组', 'error');
+      return null;
+    }
+    const gid = this.idGen.nextGroupId();
+    const group: FlowGroup = { id: gid, title: `组 ${this.idGen.groupSeq}`, parentId: null, x: pos.x, y: pos.y, w, h };
+    const ok = this.tryCommit((d) => {
+      d.groups.push(group);
+    }, '创建空组被拒绝');
+    if (!ok) return null;
+    this.selection = { kind: 'group', id: gid };
+    this.emit();
+    return group;
+  }
+
+  /**
+   * 改父（节点或组）到 newParentId（null = 提升到画布根）。
+   * 严格保持当时世界位置：换算到新父组局部坐标；不能满足包含关系则整次拒绝。
+   */
+  reparent(kind: 'node' | 'group', id: string, newParentId: string | null): boolean {
+    if (kind === 'group') {
+      const g = this.doc.groups.find((q) => q.id === id);
+      if (!g) return false;
+      if (g.parentId === newParentId) return true;
+      if (newParentId !== null && (newParentId === id || this.isDescendantGroup(id, newParentId))) {
+        this.setNotice(`改父被拒绝：不能把组 ${id} 放到它自己的后代下面（会形成循环父链）`, 'error');
+        return false;
+      }
+      const world = this.world();
+      const wg = world.groups.find((q) => q.id === id)!;
+      const newOrigin = this.parentOrigin(newParentId);
+      return this.tryCommit((d) => {
+        const dg = d.groups.find((q) => q.id === id)!;
+        dg.parentId = newParentId;
+        dg.x = wg.x - newOrigin.x;
+        dg.y = wg.y - newOrigin.y;
+      }, `组 ${id} 改父被拒绝`);
+    }
+    const node = this.doc.nodes.find((n) => n.id === id);
+    if (!node) return false;
+    if (node.parentId === newParentId) return true;
+    const world = this.world();
+    const wn = world.nodes.find((q) => q.id === id)!;
+    const newOrigin = this.parentOrigin(newParentId);
+    const ok = this.tryCommit((d) => {
+      const n = d.nodes.find((q) => q.id === id)!;
+      n.parentId = newParentId;
+      n.x = wn.x - newOrigin.x;
+      n.y = wn.y - newOrigin.y;
+      for (const p of d.ports) {
+        if (p.nodeId !== id) continue;
+        const wp = world.ports.find((q) => q.id === p.id)!;
+        p.x = wp.x - newOrigin.x;
+        p.y = wp.y - newOrigin.y;
+      }
+    }, `节点 ${id} 改父被拒绝`);
+    if (ok) this.setNotice(`节点 ${id} 已改父到 ${newParentId ?? '画布根'}，世界位置保持不变`, 'success');
+    return ok;
+  }
+
+  private isDescendantGroup(ancestorId: string, maybeDescendantId: string): boolean {
+    let cur: string | null = maybeDescendantId;
+    const byId = new Map(this.doc.groups.map((g) => [g.id, g]));
+    while (cur !== null) {
+      if (cur === ancestorId) return true;
+      cur = byId.get(cur)?.parentId ?? null;
+    }
+    return false;
+  }
+
+  /** 整体移动组到新世界原点（子孙局部坐标不变，世界位置随组平移） */
+  dragGroupTo(id: string, worldX: number, worldY: number): boolean {
+    const g = this.doc.groups.find((q) => q.id === id);
+    if (!g) return false;
+    const origin = this.parentOrigin(g.parentId);
+    const lx = Math.round(worldX) - origin.x;
+    const ly = Math.round(worldY) - origin.y;
+    if (lx === g.x && ly === g.y) return true;
+    const ok = this.tryLive((d) => {
+      const dg = d.groups.find((q) => q.id === id)!;
+      dg.x = lx;
+      dg.y = ly;
+    });
+    if (ok && this.dragSession?.kind === 'group' && this.dragSession.id === id) this.dragSession.moved = true;
+    return ok;
+  }
+
+  /** 调整组边界（局部 x/y/w/h）；容不下孩子或不满足通道时整次拒绝 */
+  commitGroupPatch(id: string, patch: Partial<Pick<FlowGroup, 'title' | 'x' | 'y' | 'w' | 'h'>>): boolean {
+    const g = this.doc.groups.find((q) => q.id === id);
+    if (!g) return false;
+    const next: FlowGroup = { ...g, ...patch };
+    next.x = Math.round(next.x);
+    next.y = Math.round(next.y);
+    next.w = Math.max(4, Math.round(next.w));
+    next.h = Math.max(4, Math.round(next.h));
+    if (typeof next.title !== 'string' || !next.title.trim()) next.title = g.title;
+    const unchanged = ['title', 'x', 'y', 'w', 'h'].every((k) => next[k as keyof FlowGroup] === g[k as keyof FlowGroup]);
+    if (unchanged) return true;
+    return this.tryCommit((d) => {
+      Object.assign(d.groups.find((q) => q.id === id)!, next);
+    }, `组 ${id} 边界调整被拒绝（不能裁掉孩子）`);
+  }
+
+  /**
+   * 解散组：直接孩子改父到本组父级（保世界位置），删除本组门与折叠标记，组本身删除。
+   * 一个撤销步整体完成。
+   */
+  dissolveGroup(id: string): boolean {
+    const g = this.doc.groups.find((q) => q.id === id);
+    if (!g) return false;
+    const world = this.world();
+    const targetParent = g.parentId;
+    const newOrigin = this.parentOrigin(targetParent);
+    const ok = this.tryCommit((d) => {
+      for (const n of d.nodes) {
+        if (n.parentId !== id) continue;
+        const wn = world.nodes.find((q) => q.id === n.id)!;
+        n.parentId = targetParent;
+        n.x = wn.x - newOrigin.x;
+        n.y = wn.y - newOrigin.y;
+        for (const p of d.ports) {
+          if (p.nodeId !== n.id) continue;
+          const wp = world.ports.find((q) => q.id === p.id)!;
+          p.x = wp.x - newOrigin.x;
+          p.y = wp.y - newOrigin.y;
+        }
+      }
+      for (const child of d.groups) {
+        if (child.parentId !== id) continue;
+        const wg = world.groups.find((q) => q.id === child.id)!;
+        child.parentId = targetParent;
+        child.x = wg.x - newOrigin.x;
+        child.y = wg.y - newOrigin.y;
+      }
+      d.gates = d.gates.filter((t) => t.groupId !== id);
+      d.foldedGroups = d.foldedGroups.filter((f) => f !== id);
+      d.groups = d.groups.filter((q) => q.id !== id);
+    }, `解散组 ${id} 被拒绝`);
+    if (ok) {
+      this.selection = null;
+      this.emit();
+      this.setNotice(`组 ${id} 已解散，孩子保留并改父到 ${targetParent ?? '画布根'}（同笔可撤销）`, 'info');
+    }
+    return ok;
+  }
+
+  // ---------- 边界门 ----------
+
+  /** 在组指定边中点附近找一个未占用的内部整数点加门 */
+  addGate(groupId: string, edge: Dir): BoundaryGate | null {
+    const g = this.doc.groups.find((q) => q.id === groupId);
+    if (!g) {
+      this.setNotice('请先选中一个组再添加边界门', 'error');
+      return null;
+    }
+    const maxAlong = (edge === 0 || edge === 2 ? g.h : g.w) - 1;
+    const occupied = new Set(
+      this.doc.gates.filter((t) => t.groupId === groupId && t.edge === edge).map((t) => t.along),
+    );
+    const mid = Math.round((1 + maxAlong) / 2);
+    let along = -1;
+    for (let delta = 0; delta <= maxAlong; delta++) {
+      const c1 = mid + delta;
+      const c2 = mid - delta;
+      if (c1 <= maxAlong && c1 >= 1 && !occupied.has(c1)) {
+        along = c1;
+        break;
+      }
+      if (c2 <= maxAlong && c2 >= 1 && !occupied.has(c2)) {
+        along = c2;
+        break;
+      }
+    }
+    if (along < 0) {
+      this.setNotice(`组 ${groupId} 该边的内部整数点已全部被门占满`, 'error');
+      return null;
+    }
+    const id = this.idGen.nextGateId();
+    const gate: BoundaryGate = { id, groupId, edge, along };
+    const ok = this.tryCommit((d) => {
+      d.gates.push(gate);
+    }, '添加边界门被拒绝');
+    if (!ok) return null;
+    this.setNotice(`已在组 ${groupId} 添加边界门 ${id}（边 ${dirName(edge)}，along=${along}）`, 'success');
+    return gate;
+  }
+
+  /** 删门：引用该门的跨组关系随后会被求解器判定阻断（不产生穿墙路径），版本守卫保证整体切换 */
+  deleteGate(gateId: string): boolean {
+    const gate = this.doc.gates.find((t) => t.id === gateId);
+    if (!gate) return false;
+    const ok = this.tryCommit((d) => {
+      d.gates = d.gates.filter((t) => t.id !== gateId);
+    }, `删除门 ${gateId} 被拒绝`);
+    if (ok) this.setNotice(`门 ${gateId} 已删除；穿越组 ${gate.groupId} 的关系将重新求解，无备用门时阻断`, 'info');
+    return ok;
+  }
+
+  /** 门沿边位置编辑 */
+  commitGateAlong(gateId: string, along: number): boolean {
+    const gate = this.doc.gates.find((t) => t.id === gateId);
+    if (!gate) return false;
+    const g = this.doc.groups.find((q) => q.id === gate.groupId)!;
+    const maxAlong = (gate.edge === 0 || gate.edge === 2 ? g.h : g.w) - 1;
+    const v = Math.round(along);
+    if (v < 1 || v > maxAlong) {
+      this.setNotice(`门沿边坐标须在 1..${maxAlong} 之间`, 'error');
+      return false;
+    }
+    if (v === gate.along) return true;
+    return this.tryCommit((d) => {
+      d.gates.find((t) => t.id === gateId)!.along = v;
+    }, `门 ${gateId} 位置修改被拒绝`);
+  }
+
+  // ---------- 折叠 / 展开 ----------
+
+  toggleFold(groupId: string): boolean {
+    const g = this.doc.groups.find((q) => q.id === groupId);
+    if (!g) return false;
+    const willFold = !this.doc.foldedGroups.includes(groupId);
+    const ok = this.tryCommit((d) => {
+      d.foldedGroups = d.foldedGroups.filter((f) => f !== groupId);
+      if (willFold) d.foldedGroups.push(groupId);
+    }, '折叠/展开被拒绝');
+    if (ok) this.setNotice(willFold ? `组 ${groupId} 已折叠：隐藏内部节点，边界展示代理端点` : `组 ${groupId} 已展开：恢复原始端口身份与完整路由`, 'info');
+    return ok;
   }
 
   // ---------- 工程参数 ----------
@@ -563,9 +920,9 @@ export class ProjectStore {
   setPenalty(value: number): void {
     const p = Math.max(0, Math.min(100000, Math.round(value)));
     if (p === this.doc.turnPenalty) return;
-    this.commit((d) => {
+    this.tryCommit((d) => {
       d.turnPenalty = p;
-    });
+    }, '罚值修改被拒绝');
   }
 
   setCanvasSize(W: number, H: number): boolean {
@@ -575,17 +932,11 @@ export class ProjectStore {
       this.setNotice('画布尺寸需在 20–4000 的整数范围内', 'error');
       return false;
     }
-    const overflow = this.doc.nodes.some((n) => n.x + n.w > w || n.y + n.h > h || n.x < 0 || n.y < 0);
-    if (overflow) {
-      this.setNotice('新画布小于现有节点包围范围，请先移动/缩小节点', 'error');
-      return false;
-    }
     if (w === this.doc.width && h === this.doc.height) return true;
-    this.commit((d) => {
+    return this.tryCommit((d) => {
       d.width = w;
       d.height = h;
-    });
-    return true;
+    }, '画布尺寸调整被拒绝（现有节点或组超出新边界）');
   }
 
   // ---------- 基准 / 导出 ----------
@@ -594,7 +945,6 @@ export class ProjectStore {
     if (this.benchRunning) return;
     this.benchRunning = true;
     this.emit();
-    // 让按钮状态先渲染
     await new Promise((r) => setTimeout(r, 30));
     try {
       this.benchmark = runBenchmark(this.doc.turnPenalty, true);
@@ -607,39 +957,67 @@ export class ProjectStore {
     }
   }
 
-  /** 导出当前版本全部已确认路径的 SVG；存在待重算/无解/旧版本时拒绝 */
+  /** 导出全展开稿：当前版本全部已确认门控路径的 SVG */
   exportSvg(): boolean {
+    return this.exportSvgInternal('expanded');
+  }
+
+  /** 导出当前折叠视图稿：代理端点 + 折叠可见图重布线，仍含每条源关系身份 */
+  exportSvgFolded(): boolean {
+    return this.exportSvgInternal('folded');
+  }
+
+  private exportSvgInternal(mode: 'expanded' | 'folded'): boolean {
+    if (mode === 'folded' && this.doc.foldedGroups.length === 0) {
+      this.setNotice('当前没有折叠中的组，折叠视图稿与全展开稿相同', 'info');
+    }
     const key = docGeometryKey(this.doc);
-    const entries: Array<{ relationId: string; path: RouteSolution }> = [];
     const notReady: string[] = [];
-    for (const rel of this.doc.relations) {
-      const rt = this.runtimes[rel.id];
-      if (rt && rt.phase === 'confirmed' && rt.path && rt.settledKey === key && !rt.stale) {
-        entries.push({ relationId: rel.id, path: rt.path });
-      } else {
-        notReady.push(rel.id);
+    if (mode === 'expanded') {
+      for (const rel of this.doc.relations) {
+        const rt = this.runtimes[rel.id];
+        if (!(rt && rt.phase === 'confirmed' && rt.path && rt.settledKey === key && !rt.stale)) notReady.push(rel.id);
+      }
+      if (notReady.length > 0) {
+        this.setNotice(`关系 ${notReady.join('、')} 尚未取得当前版本的合法确认路径，未证实合法前不能导出 SVG`, 'error');
+        return false;
+      }
+      try {
+        const entries = this.doc.relations.map((rel) => ({ relationId: rel.id, path: this.runtimes[rel.id].path! }));
+        const svg = buildSvgDocument(this.doc, entries, 'expanded');
+        downloadSvg(`${safeFileName(this.doc.name)}-full.svg`, svg);
+        this.setNotice(`已导出全展开 SVG（${entries.length} 条含源关系身份的门控确认路径）`, 'success');
+        return true;
+      } catch (err) {
+        const msg = err instanceof ExportBlockedError ? err.message : err instanceof Error ? err.message : String(err);
+        this.setNotice(`SVG 导出被拦截：${msg}`, 'error');
+        return false;
       }
     }
+    // folded
+    const foldKey = this.foldKey();
+    for (const rel of this.doc.relations) {
+      const rt = this.foldedRuntimes[rel.id];
+      if (rt && rt.phase === 'confirmed' && rt.settledKey === foldKey && !rt.stale) continue;
+      notReady.push(rel.id);
+    }
     if (notReady.length > 0) {
-      this.setNotice(
-        `关系 ${notReady.join('、')} 尚未取得当前版本的合法确认路径（求解中/待重算/阻断），未证实合法前不能导出 SVG`,
-        'error',
-      );
+      this.setNotice(`折叠视图关系 ${notReady.join('、')} 尚未完成当前版本重布线，不能导出折叠稿`, 'error');
       return false;
     }
     try {
-      const svg = buildSvgDocument(this.doc, entries);
-      downloadSvg(`${safeFileName(this.doc.name)}.svg`, svg);
-      this.setNotice(`已导出 SVG（${entries.length} 条当前版本确认路径，含箭头）`, 'success');
+      const svg = buildSvgDocument(this.doc, [], 'folded', this.foldedRuntimes);
+      downloadSvg(`${safeFileName(this.doc.name)}-folded.svg`, svg);
+      this.setNotice('已导出折叠视图 SVG（代理端点 + 源关系身份，内部关系已隐藏）', 'success');
       return true;
     } catch (err) {
-      const msg = err instanceof ExportBlockedError ? err.message : err instanceof Error ? err.message : String(err);
-      this.setNotice(`SVG 导出被拦截：${msg}`, 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setNotice(`折叠 SVG 导出被拦截：${msg}`, 'error');
       return false;
     }
   }
 
-  /** 供 UI 查询的路径状态汇总 */
+  /** 供 UI 查询的全展开路径状态汇总 */
   pathSummary(): { total: number; confirmed: number; stale: number; solving: number; blocked: number } {
     const s = { total: this.doc.relations.length, confirmed: 0, stale: 0, solving: 0, blocked: 0 };
     const key = docGeometryKey(this.doc);
@@ -652,16 +1030,35 @@ export class ProjectStore {
     }
     return s;
   }
-}
 
-type FlowRelationLike = ProjectDoc['relations'][number];
+  /** 折叠视图路由状态汇总（只统计折叠后仍可见的关系） */
+  foldedSummary(): { total: number; confirmed: number; stale: number; solving: number; blocked: number } {
+    const s = { total: 0, confirmed: 0, stale: 0, solving: 0, blocked: 0 };
+    const key = this.foldKey();
+    for (const rel of this.doc.relations) {
+      const rt = this.foldedRuntimes[rel.id];
+      if (!rt) continue; // 纯内部关系折叠后不可见，不计入
+      s.total += 1;
+      if (rt.phase === 'blocked') s.blocked += 1;
+      else if (rt.stale || rt.settledKey !== key) s.stale += 1;
+      else if (rt.phase === 'confirmed') s.confirmed += 1;
+      else s.solving += 1;
+    }
+    return s;
+  }
+
+  /** 最近一次校验错误（UI 展示载入拒绝原因） */
+  validationErrors(): DocValidationError[] {
+    return validateGroupDoc(this.doc);
+  }
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   if (lo > hi) return lo;
   return Math.max(lo, Math.min(hi, v));
 }
 
-/** 把任意指针坐标吸附到端口声明边的内部整数点 */
+/** 把任意指针坐标吸附到端口声明边的内部整数点（父组局部坐标） */
 function clampedPortTarget(port: FlowPort, node: FlowNode, mx: number, my: number): { x: number; y: number } {
   const rx = Math.round(mx);
   const ry = Math.round(my);

@@ -11,7 +11,8 @@ export default function StatusBar({ store }: { store: ProjectStore }) {
         画布 <b>{doc.width}×{doc.height}</b>
       </span>
       <span className="stat">
-        节点 <b>{doc.nodes.length}</b> · 端口 <b>{doc.ports.length}</b> · 关系 <b>{doc.relations.length}</b>
+        节点 <b>{doc.nodes.length}</b> · 组 <b>{doc.groups.length}</b> · 门 <b>{doc.gates.length}</b> · 端口 <b>{doc.ports.length}</b> · 关系 <b>{doc.relations.length}</b>
+        {doc.foldedGroups.length > 0 && <> · 折叠 <b>{doc.foldedGroups.length}</b></>}
       </span>
       <span className="stat path-summary">
         {summary.total === 0 ? (

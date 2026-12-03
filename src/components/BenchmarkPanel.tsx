@@ -1,10 +1,26 @@
+import { useState } from 'react';
 import { BenchmarkStage } from '../geometry/benchmark';
+import { GroupBenchmarkReport, runGroupBenchmark } from '../geometry/groupBenchmark';
 import { ProjectStore } from '../state/store';
 import { useStore } from '../state/useStore';
 
 export default function BenchmarkPanel({ store }: { store: ProjectStore }) {
   useStore(store);
   const report = store.benchmark;
+  const [groupReport, setGroupReport] = useState<GroupBenchmarkReport | null>(null);
+  const [groupRunning, setGroupRunning] = useState(false);
+
+  const runGroup = () => {
+    setGroupRunning(true);
+    // 让按钮状态先渲染
+    setTimeout(() => {
+      try {
+        setGroupReport(runGroupBenchmark());
+      } finally {
+        setGroupRunning(false);
+      }
+    }, 30);
+  };
 
   return (
     <div className="panel-body benchmark-panel">
@@ -54,6 +70,75 @@ export default function BenchmarkPanel({ store }: { store: ProjectStore }) {
           <p className="hint">
             命令行复现并写出完整 JSON 报告：<code>npm run benchmark</code> → <code>benchmark/report.json</code>。
           </p>
+        </>
+      )}
+
+      <h3 className="inspect-heading">组门控基准（两层嵌套 · 每层两门 · 近障碍）</h3>
+      <p className="hint">
+        门控整格参考、门控压缩可见图、区域门距离表三路对拍；随后只改最内组一块障碍，
+        记录准备量、区域展开、接口表大小与逐区域失效传播（未改区域不重算）。
+      </p>
+      <button className="btn block" disabled={groupRunning} onClick={runGroup}>
+        {groupRunning ? '正在运行组基准…' : groupReport ? '重新运行组门控基准' : '运行组门控基准'}
+      </button>
+      {groupReport && (
+        <>
+          <table className="bench-table">
+            <thead>
+              <tr><th>阶段</th><th>整格参考</th><th>压缩可见图</th><th>区域表组合</th><th>穿门</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>初始</td>
+                <td>{groupReport.initial.referenceCost}</td>
+                <td>{groupReport.initial.visibilityCost}</td>
+                <td>{groupReport.initial.regionCost}</td>
+                <td className="mono">{groupReport.initial.gatesUsed.join('→')}</td>
+              </tr>
+              <tr>
+                <td>改最内组障碍后</td>
+                <td>{groupReport.afterInnerObstacle.referenceCost}</td>
+                <td>{groupReport.afterInnerObstacle.visibilityCost}</td>
+                <td>{groupReport.afterInnerObstacle.regionCost}</td>
+                <td className="mono">{groupReport.afterInnerObstacle.gatesUsed.join('→')}</td>
+              </tr>
+            </tbody>
+          </table>
+          <h3 className="inspect-heading">区域接口表与失效传播（方向化表项）</h3>
+          <table className="bench-table">
+            <thead>
+              <tr><th>区域</th><th>终端</th><th>表项数（初始）</th><th>表项数（改后）</th><th>改后状态</th></tr>
+            </thead>
+            <tbody>
+              {groupReport.afterInnerObstacle.regionTables.map((t) => {
+                const before = groupReport.initial.regionTables.find((q) => q.region === t.region);
+                return (
+                  <tr key={t.region}>
+                    <td>{t.region}</td>
+                    <td>{t.terminals}</td>
+                    <td>{before?.entryCount ?? '—'}</td>
+                    <td>{t.entryCount}</td>
+                    <td>
+                      {t.rebuilt ? (
+                        <span className="badge warn">重建</span>
+                      ) : (
+                        <span className="badge ok">复用（未重算）</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <p className="hint">
+            图准备：{groupReport.preparation.graphVertices} 顶点 / {groupReport.preparation.graphEdges} 压缩段 / {groupReport.preparation.buildMs.toFixed(2)} ms；
+            三算法一致 <b>{groupReport.costAgreement ? '✓' : '✗'}</b>，未改区域全部复用 <b>{groupReport.untouchedRegionsReused ? '✓' : '✗'}</b>。
+          </p>
+          <ul className="conclusion-list">
+            {groupReport.conclusions.map((c, i) => (
+              <li key={i}>{c}</li>
+            ))}
+          </ul>
         </>
       )}
     </div>

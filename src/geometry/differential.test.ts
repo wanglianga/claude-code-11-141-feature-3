@@ -43,7 +43,7 @@ function randomLayout(rand: () => number, big: boolean): { W: number; H: number;
     for (let attempt = 0; attempt < 300; attempt++) {
       const x = Math.floor(rand() * (W - w + 1));
       const y = Math.floor(rand() * (H - h + 1));
-      const candidate: FlowNode = { id: `n${i}`, title: `节点${i}`, x, y, w, h };
+      const candidate: FlowNode = { id: `n${i}`, title: `节点${i}`, x, y, w, h, parentId: null };
       if (nodes.every((n) => rectsDisjointClosed(candidate, n))) {
         placed = candidate;
         break;

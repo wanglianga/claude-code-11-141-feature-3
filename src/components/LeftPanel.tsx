@@ -77,13 +77,29 @@ export default function LeftPanel({ store }: { store: ProjectStore }) {
       </section>
 
       <section className="panel-section">
-        <h2 className="panel-title">元素</h2>
+        <h2 className="panel-title">元素与组</h2>
         <button className="btn primary block" onClick={() => store.addNode()}>
           ＋ 添加矩形节点（稳定编号 + 标题）
         </button>
+        <button className="btn block" onClick={() => store.addEmptyGroup()} title="在画布根创建一个可嵌套的矩形容器组">
+          ＋ 添加空组（矩形容器）
+        </button>
+        <button
+          className="btn block"
+          onClick={() => {
+            if (store.selection?.kind !== 'node') {
+              store.setNotice('请先在画布选中一个节点，再把它包进新组', 'error');
+              return;
+            }
+            store.createGroupFromSelection();
+          }}
+          title="为选中节点创建容器组并自动改父（保持世界位置）"
+        >
+          把选中节点包进新组
+        </button>
         <p className="hint">
-          选中节点后，在右侧「属性」页可向其四条边放置端口、编辑标题与坐标尺寸；
-          从端口拖到另一端口即可建立有向关系。
+          选中组后在右侧「属性」页可添加边界门、调整边界（容不下孩子会整次拒绝）、折叠/展开或解散；
+          跨组关系只能经声明的门沿法向短段穿越。
         </p>
       </section>
 
